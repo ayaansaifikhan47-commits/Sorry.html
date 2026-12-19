@@ -1,0 +1,475 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="theme-color" content="#06020a">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Sorry Jaan</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:wght@500&family=Great+Vibes&display=swap" rel="stylesheet">
+<style>
+  html, body { margin: 0; height: 100%; background: #06020a; overflow: hidden;
+    overscroll-behavior: none; touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
+  canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
+  #hint { position: fixed; left: 0; right: 0; bottom: max(18px, env(safe-area-inset-bottom));
+    text-align: center; font: 11px/1.4 "Cormorant Garamond", Georgia, serif; font-weight: 500;
+    letter-spacing: .32em; text-transform: uppercase; color: rgba(255,170,180,.6);
+    pointer-events: none; opacity: 0; transition: opacity 1.4s; }
+  #hint.show { opacity: 1; }
+</style>
+</head>
+<body>
+<canvas id="c" aria-label="A heart made of the word sorry in 20 languages, ending with the words Sorry Jaan"></canvas>
+<div id="hint">Tap to replay</div>
+
+<script>
+"use strict";
+/* SORRY JAAN
+   Scene 1: a heart built from "Sorry" in 20 languages, with a heartbeat.
+   Scene 2: the words dissolve, a glowing heart draws itself in the middle
+            and "Sorry Jaan" is written inside it. Tap to replay. */
+
+const PHRASES = [
+  "I'm sorry", "Özür dilerim", "Lo siento", "Je suis désolé",
+  "Es tut mir leid", "Mi dispiace", "Desculpa", "Прости меня",
+  "미안해", "ごめんなさい", "对不起", "मुझे माफ़ करना",
+  "Συγγνώμη", "Het spijt me", "Förlåt", "Przepraszam",
+  "ขอโทษ", "Xin lỗi", "Maafkan aku", "Вибач",
+];
+
+const BGC = [6 / 255, 2 / 255, 10 / 255];
+const FLASH = [1.0, 0.86, 0.80];
+const GOLD = [1.0, 0.80, 0.55];
+const DURATION = 10, ANIM = 0.7;
+const SIZES = [9, 10, 11, 12];
+const FAMILY = 'Arial, "Noto Sans", "Segoe UI", Roboto, "Hiragino Sans", "Apple SD Gothic Neo", "Noto Sans CJK SC", "Noto Sans Devanagari", "Noto Sans Thai", system-ui, sans-serif';
+const SCRIPT = '"Great Vibes", "Snell Roundhand", "Segoe Script", "Apple Chancery", "Brush Script MT", cursive';
+const SERIF = '"Cormorant Garamond", Georgia, "Times New Roman", serif';
+
+// timeline (seconds)
+const T_BUILD_END = 0.3 + DURATION + ANIM;   // ~11
+const T_OUT = 15.0;                          // words start dissolving
+const T_OUT_LEN = 2.2;
+const T_FINAL = 16.4;                        // heart outline starts drawing
+const T_TRACE = 2.4;
+const T_TEXT = T_FINAL + 1.2;                // "Sorry" starts writing
+
+const canvas = document.getElementById("c");
+const ctx = canvas.getContext("2d", { alpha: false });
+const hint = document.getElementById("hint");
+
+const clamp = v => Math.max(0, Math.min(1, v));
+const smooth = t => { t = clamp(t); return t * t * (3 - 2 * t); };
+const mix = (a, b, k) => a.map((p, i) => p + (b[i] - p) * k);
+const dim = (c, k) => c.map(v => v * k);
+const hx = c => `rgb(${c.map(v => Math.round(clamp(v) * 255)).join(",")})`;
+const rgba = (c, a) => `rgba(${c.map(v => Math.round(clamp(v) * 255)).join(",")},${a})`;
+
+function mulberry32(a) {
+  return () => { a |= 0; a = a + 0x6D2B79F5 | 0; let t = Math.imul(a ^ a >>> 15, 1 | a);
+    t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; };
+}
+
+// heart curve, unit coordinates (x +-16, y -17..12, y up)
+const heartU = a => [
+  16 * Math.sin(a) ** 3,
+  13 * Math.cos(a) - 5 * Math.cos(2 * a) - 2 * Math.cos(3 * a) - Math.cos(4 * a),
+];
+const UNIT_POLY = Array.from({ length: 361 }, (_, i) => heartU(2 * Math.PI * i / 360));
+
+function heartPath(c, cx, cy, size) {          // small filled heart shape
+  c.beginPath();
+  for (let i = 0; i <= 60; i++) {
+    const [x, y] = heartU(2 * Math.PI * i / 60);
+    const px = cx + x * size / 32, py = cy - (y + 2.5) * size / 32;
+    i ? c.lineTo(px, py) : c.moveTo(px, py);
+  }
+  c.closePath();
+}
+
+let VW = 0, VH = 0, DPR = 1;
+let S = null, bgCanvas = null, bokehSprite = null, glowSprite = null;
+
+function makeSprites() {
+  const mkS = (n, stops) => {
+    const c = document.createElement("canvas"); c.width = c.height = n;
+    const x = c.getContext("2d"), g = x.createRadialGradient(n / 2, n / 2, 0, n / 2, n / 2, n / 2);
+    stops.forEach(([o, col]) => g.addColorStop(o, col));
+    x.fillStyle = g; x.fillRect(0, 0, n, n); return c;
+  };
+  bokehSprite = mkS(64, [[0, "rgba(255,120,140,0.55)"], [0.6, "rgba(255,90,120,0.22)"], [1, "rgba(255,90,120,0)"]]);
+  glowSprite = mkS(256, [[0, "rgba(255,70,100,0.55)"], [0.45, "rgba(190,30,70,0.22)"], [1, "rgba(120,10,50,0)"]]);
+}
+
+function makeBackground() {
+  bgCanvas = document.createElement("canvas");
+  bgCanvas.width = Math.round(VW * DPR); bgCanvas.height = Math.round(VH * DPR);
+  const x = bgCanvas.getContext("2d");
+  x.scale(DPR, DPR);
+  const g = x.createLinearGradient(0, 0, 0, VH);
+  g.addColorStop(0, "#12040f"); g.addColorStop(0.5, "#1c0614"); g.addColorStop(1, "#06020a");
+  x.fillStyle = g; x.fillRect(0, 0, VW, VH);
+  const r = x.createRadialGradient(VW / 2, VH * 0.5, 0, VW / 2, VH * 0.5, Math.max(VW, VH) * 0.7);
+  r.addColorStop(0, "rgba(120,20,55,0.38)"); r.addColorStop(0.55, "rgba(60,8,36,0.16)"); r.addColorStop(1, "rgba(0,0,0,0)");
+  x.fillStyle = r; x.fillRect(0, 0, VW, VH);
+  const v = x.createRadialGradient(VW / 2, VH / 2, Math.min(VW, VH) * 0.35, VW / 2, VH / 2, Math.max(VW, VH) * 0.8);
+  v.addColorStop(0, "rgba(0,0,0,0)"); v.addColorStop(1, "rgba(0,0,0,0.65)");
+  x.fillStyle = v; x.fillRect(0, 0, VW, VH);
+}
+
+function build() {
+  const rnd = mulberry32(11);
+  const uni = (a, b) => a + (b - a) * rnd();
+  const pick = arr => arr[Math.floor(rnd() * arr.length)];
+
+  const SC = Math.min(VW * 0.94 / 32, VH * 0.78 / 30);
+  const k = Math.max(0.6, Math.min(1.15, SC / 21 * 1.08));
+  const SY = Math.max(1, Math.min(1.45, VH * 0.62 / (29 * SC)));
+  const OY = SC * 20 / 21, GAP = 7 * k, LIFT = 34 * SC / 21, MINSPAN = 14 * k;
+  const px = z => z * (4 / 3) * k;
+
+  const heart = a => { const [x, y] = heartU(a); return [x * SC, (y * SC + OY) * SY]; };
+  const POLY = Array.from({ length: 720 }, (_, i) => heart(2 * Math.PI * i / 720));
+  const EDGES = POLY.map((p, i) => [p, POLY[(i + 1) % POLY.length]]);
+  const ys = POLY.map(p => p[1]);
+  const YMAX = Math.max(...ys), YMIN = Math.min(...ys), CY = (YMAX + YMIN) / 2;
+
+  const spans = y => {
+    const xs = [];
+    for (const [[x1, y1], [x2, y2]] of EDGES)
+      if ((y1 <= y && y < y2) || (y2 <= y && y < y1)) xs.push(x1 + (y - y1) * (x2 - x1) / (y2 - y1));
+    xs.sort((a, b) => a - b);
+    const out = [];
+    for (let i = 0; i + 1 < xs.length; i += 2) out.push([xs[i], xs[i + 1]]);
+    return out;
+  };
+  const intersect = (A, B) => {
+    const out = [];
+    for (const a of A) for (const b of B) {
+      const lo = Math.max(a[0], b[0]), hi = Math.min(a[1], b[1]);
+      if (hi - lo > MINSPAN) out.push([lo, hi]);
+    }
+    return out;
+  };
+
+  const mc = document.createElement("canvas").getContext("2d");
+  const fontOf = (size, extra = 0) => `bold ${(px(size) + extra).toFixed(1)}px ${FAMILY}`;
+  const measure = (text, size) => { mc.font = fontOf(size); return mc.measureText(text).width; };
+
+  let order = [], oi = 0;
+  const next = () => {
+    if (oi >= order.length) {
+      order = PHRASES.slice();
+      for (let i = order.length - 1; i > 0; i--) { const j = Math.floor(rnd() * (i + 1)); [order[i], order[j]] = [order[j], order[i]]; }
+      oi = 0;
+    }
+    return order[oi++];
+  };
+
+  const rowH = px(12) * 1.25 + 4, half = rowH / 2;
+  const placed = [];
+  for (let y = YMAX - half; y > YMIN + half; y -= rowH) {
+    const row = intersect(spans(y + half), spans(y - half));
+    for (let [lo, hi] of row) {
+      lo += 4; hi -= 4;
+      let cur = lo + uni(0, 8);
+      const line = [];
+      for (;;) {
+        let fit = null;
+        for (let t = 0; t < 40; t++) {
+          const text = next(), size = t < 10 ? pick(SIZES) : SIZES[0], w = measure(text, size);
+          if (cur + w <= hi) { fit = { text, size, w }; break; }
+        }
+        if (!fit) break;
+        line.push([cur + fit.w / 2, fit.text, fit.size, fit.w]);
+        cur += fit.w + GAP;
+      }
+      if (!line.length) continue;
+      if (line.length > 1) {
+        const left = hi - (line[line.length - 1][0] + line[line.length - 1][3] / 2);
+        line.forEach((it, i) => { it[0] += left * i / (line.length - 1); });
+      } else line[0][0] = (lo + hi) / 2;
+      line.forEach(([x, text, size], i) =>
+        placed.push({ x, y, text, size, edge: i === 0 || i === line.length - 1 }));
+    }
+  }
+
+  // palette: deep wine -> rose, outline words get a touch of rose-gold
+  const wine = [0.50, 0.02, 0.14], rose = [0.93, 0.16, 0.30], bright = [1.0, 0.42, 0.48];
+  for (const p of placed) {
+    const rad = Math.min(1, Math.hypot(p.x / (16 * SC), (p.y - CY) / (14.5 * SC * SY)));
+    let base = mix(wine, rose, 0.25 + 0.75 * rad);
+    base = mix(base, bright, uni(0, 0.35));
+    if (p.edge) base = mix(base, GOLD, 0.38);
+    p.color = base.map(v => Math.min(1, v));
+    p.rad = rad;
+    p.dx = uni(-10, 10) * k;
+    p.font = fontOf(p.size); p.big = fontOf(p.size, 1.3);
+  }
+  const edges = placed.filter(p => p.edge), inner = placed.filter(p => !p.edge);
+  const ang = p => (Math.atan2(p.x, p.y - CY) + 2 * Math.PI) % (2 * Math.PI);
+  edges.sort((a, b) => ang(a) - ang(b));
+  inner.forEach(p => p.sortKey = -p.rad + uni(0, 0.08));
+  inner.sort((a, b) => a.sortKey - b.sortKey);
+  const items = edges.concat(inner);
+  items.forEach((p, i) => { p.t0 = 0.3 + i * DURATION / items.length; });
+
+  // ambient bokeh
+  const bokeh = Array.from({ length: 26 }, () => ({
+    x: Math.random(), y: Math.random(), r: uni(14, 46) * Math.max(0.7, k),
+    vy: uni(0.004, 0.012), vx: uni(-0.003, 0.003), ph: uni(0, 6.28), a: uni(0.25, 0.8),
+  }));
+  const stars = Array.from({ length: 22 }, () => ({ a: uni(0, 6.28), d: uni(0.62, 1.08), ph: uni(0, 6.28), s: uni(4, 11), sp: uni(1, 2.6) }));
+
+  return { items, CY, LIFT, k, SC, SY, rnd, bokeh, stars, rise: [], lastRise: 0,
+           start: performance.now(), last: performance.now(), shimmer: null, nextShimmer: 0, replayHint: false };
+}
+
+function resize() {
+  DPR = Math.min(window.devicePixelRatio || 1, 3);
+  VW = window.innerWidth; VH = window.innerHeight;
+  canvas.width = Math.round(VW * DPR); canvas.height = Math.round(VH * DPR);
+  makeBackground();
+  const t0 = S ? S.start : performance.now();
+  S = build(); S.start = t0;
+}
+
+function beat(t) {
+  const ph = (t % 1.25) / 1.25, p = (c, w) => Math.exp(-(((ph - c) / w) ** 2));
+  return p(0.06, 0.07) + 0.7 * p(0.24, 0.08);
+}
+
+function drawLabel(t, alpha) {
+  if (alpha <= 0.01) return;
+  const size = Math.max(11, Math.min(16, VW * 0.034));
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  ctx.font = `500 ${size}px ${SERIF}`;
+  ctx.textAlign = "center"; ctx.textBaseline = "middle";
+  if ("letterSpacing" in ctx) ctx.letterSpacing = `${size * 0.32}px`;
+  ctx.fillStyle = "rgba(255,190,190,0.8)";
+  const y = Math.max(34, (VH - S.SC * 30 * S.SY) / 2 - 18);
+  ctx.fillText("I'M SORRY", VW / 2 + size * 0.16, Math.min(y, VH * 0.2));
+  ctx.font = `500 ${size * 0.72}px ${SERIF}`;
+  if ("letterSpacing" in ctx) ctx.letterSpacing = `${size * 0.28}px`;
+  ctx.fillStyle = "rgba(255,170,170,0.5)";
+  ctx.fillText("IN 20 LANGUAGES", VW / 2 + size * 0.14, Math.min(y, VH * 0.2) + size * 1.5);
+  ctx.restore();
+}
+
+function drawFinal(t, dt) {
+  const u = Math.min(VW * 0.86 / 32, VH * 0.72 / 29, 19);
+  const cx = VW / 2, cy = VH / 2;
+  const ox = x => cx + x * u, oy = y => cy - (y + 2.5) * u;
+  const ft = t - T_FINAL;
+  const pulse = 1 + 0.025 * beat(t);
+
+  ctx.save();
+  ctx.translate(cx, cy); ctx.scale(pulse, pulse); ctx.translate(-cx, -cy);
+
+  // glow behind
+  const ga = smooth(ft / 2) * (0.75 + 0.25 * beat(t));
+  ctx.globalCompositeOperation = "lighter";
+  ctx.globalAlpha = ga;
+  const gs = u * 46;
+  ctx.drawImage(glowSprite, cx - gs / 2, cy - gs / 2, gs, gs);
+  ctx.globalCompositeOperation = "source-over";
+  ctx.globalAlpha = 1;
+
+  // soft fill once traced
+  const fillA = smooth((ft - T_TRACE * 0.7) / 1.6);
+  if (fillA > 0) {
+    ctx.beginPath();
+    UNIT_POLY.forEach(([x, y], i) => i ? ctx.lineTo(ox(x), oy(y)) : ctx.moveTo(ox(x), oy(y)));
+    ctx.closePath();
+    const g = ctx.createRadialGradient(cx, cy - u * 3, 0, cx, cy, u * 18);
+    g.addColorStop(0, `rgba(160,20,60,${0.34 * fillA})`); g.addColorStop(1, `rgba(60,4,30,${0.14 * fillA})`);
+    ctx.fillStyle = g; ctx.fill();
+  }
+
+  // outline traced
+  const p = smooth(ft / T_TRACE);
+  const n = Math.floor(p * (UNIT_POLY.length - 1));
+  if (n > 1) {
+    ctx.lineJoin = ctx.lineCap = "round";
+    for (const [w, col, blur] of [[5, "rgba(255,60,100,0.35)", 22], [2, "rgba(255,200,190,0.95)", 8]]) {
+      ctx.beginPath();
+      for (let i = 0; i <= n; i++) { const [x, y] = UNIT_POLY[i]; i ? ctx.lineTo(ox(x), oy(y)) : ctx.moveTo(ox(x), oy(y)); }
+      ctx.lineWidth = w; ctx.strokeStyle = col; ctx.shadowColor = "rgba(255,70,110,0.9)"; ctx.shadowBlur = blur;
+      ctx.stroke();
+    }
+    ctx.shadowBlur = 0;
+    if (p < 1) {                                   // glowing pen tip
+      const [x, y] = UNIT_POLY[n];
+      ctx.globalCompositeOperation = "lighter";
+      ctx.drawImage(bokehSprite, ox(x) - 18, oy(y) - 18, 36, 36);
+      ctx.globalCompositeOperation = "source-over";
+    }
+  }
+  ctx.restore();
+
+  // "Sorry Jaan"
+  const tt = t - T_TEXT;
+  if (tt > 0) {
+    ctx.save();
+    ctx.textBaseline = "alphabetic"; ctx.textAlign = "left";
+    ctx.font = `100px ${SCRIPT}`;
+    const w100 = Math.max(ctx.measureText("Sorry").width, ctx.measureText("Jaan").width);
+    const size = Math.min(16 * u / w100 * 100, 170);
+    ctx.font = `${size}px ${SCRIPT}`;
+    const lines = ["Sorry", "Jaan"];
+    const baselines = [cy - u * 0.9, cy + size * 0.78 - u * 0.9];
+    const breathe = 14 + 8 * Math.sin(t * 2.2);
+    lines.forEach((txt, i) => {
+      const q = smooth((tt - i * 1.0) / 1.5);
+      if (q <= 0) return;
+      const w = ctx.measureText(txt).width, x0 = cx - w / 2, y0 = baselines[i];
+      ctx.save();
+      ctx.beginPath(); ctx.rect(x0 - size * 0.3, y0 - size * 1.2, (w + size * 0.6) * q, size * 1.9); ctx.clip();
+      const g = ctx.createLinearGradient(0, y0 - size * 0.8, 0, y0 + size * 0.3);
+      g.addColorStop(0, "#fff4ea"); g.addColorStop(1, "#ffb3b8");
+      ctx.fillStyle = g; ctx.shadowColor = "rgba(255,70,110,0.95)"; ctx.shadowBlur = breathe;
+      ctx.fillText(txt, x0, y0);
+      ctx.restore();
+      if (q < 1) {                                  // sparkle on the writing edge
+        const ex = x0 - size * 0.3 + (w + size * 0.6) * q;
+        ctx.globalCompositeOperation = "lighter";
+        ctx.drawImage(bokehSprite, ex - 22, y0 - size * 0.35 - 22, 44, 44);
+        ctx.globalCompositeOperation = "source-over";
+      }
+    });
+    ctx.restore();
+  }
+
+  // twinkling sparkles around the heart
+  ctx.save();
+  ctx.globalCompositeOperation = "lighter";
+  for (const s of S.stars) {
+    const a = smooth((ft - 1.5) / 1.5) * (0.5 + 0.5 * Math.sin(t * s.sp + s.ph));
+    if (a < 0.03) continue;
+    const x = cx + Math.cos(s.a) * u * 17 * s.d, y = cy + Math.sin(s.a) * u * 15 * s.d - u;
+    ctx.globalAlpha = a; ctx.fillStyle = "#ffe3d6";
+    const r = s.s * 0.5 * (VW < 500 ? 0.8 : 1);
+    ctx.beginPath(); ctx.moveTo(x, y - r * 2); ctx.quadraticCurveTo(x, y, x + r * 2, y);
+    ctx.quadraticCurveTo(x, y, x, y + r * 2); ctx.quadraticCurveTo(x, y, x - r * 2, y);
+    ctx.quadraticCurveTo(x, y, x, y - r * 2); ctx.fill();
+  }
+  ctx.restore();
+
+  // rising mini hearts
+  if (ft > 1.0 && t - S.lastRise > 0.35 && S.rise.length < 40) {
+    S.lastRise = t;
+    S.rise.push({ x: Math.random() * VW, y: VH + 20, s: 9 + Math.random() * 20, v: 28 + Math.random() * 46,
+                  ph: Math.random() * 6.28, sw: 8 + Math.random() * 18, a: 0.25 + Math.random() * 0.5 });
+  }
+  for (const h of S.rise) {
+    h.y -= h.v * dt;
+    const a = h.a * clamp(h.y / (VH * 0.25)) * clamp((VH - h.y) / 60);
+    ctx.save(); ctx.globalAlpha = a;
+    heartPath(ctx, h.x + Math.sin(t * 0.9 + h.ph) * h.sw, h.y, h.s);
+    ctx.fillStyle = "#ff5c7c"; ctx.shadowColor = "rgba(255,70,110,0.8)"; ctx.shadowBlur = 10; ctx.fill();
+    ctx.restore();
+  }
+  S.rise = S.rise.filter(h => h.y > -30);
+
+  if (tt > 3.2 && !S.replayHint) { S.replayHint = true; hint.classList.add("show"); }
+}
+
+function draw(now) {
+  const t = (now - S.start) / 1000;
+  const dt = Math.min((now - S.last) / 1000, 0.05); S.last = now;
+
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.globalAlpha = 1; ctx.globalCompositeOperation = "source-over";
+  ctx.drawImage(bgCanvas, 0, 0);
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+
+  // bokeh
+  ctx.globalCompositeOperation = "lighter";
+  for (const b of S.bokeh) {
+    b.y -= b.vy * dt; b.x += b.vx * dt;
+    if (b.y < -0.1) { b.y = 1.1; b.x = Math.random(); }
+    const a = b.a * (0.55 + 0.45 * Math.sin(t * 0.6 + b.ph)) * 0.55;
+    ctx.globalAlpha = a;
+    ctx.drawImage(bokehSprite, b.x * VW - b.r, b.y * VH - b.r, b.r * 2, b.r * 2);
+  }
+  ctx.globalAlpha = 1; ctx.globalCompositeOperation = "source-over";
+
+  const out = smooth((t - T_OUT) / T_OUT_LEN);           // words dissolving
+  const built = smooth((t - 9) / 3);
+  const hb = built * (1 - out) * beat(t);
+
+  // glow behind the word-heart
+  const heartCy = VH / 2 + S.CY;
+  const gA = clamp(t / 6) * (1 - out) * (0.55 + 0.45 * hb);
+  if (gA > 0.01) {
+    ctx.globalCompositeOperation = "lighter"; ctx.globalAlpha = gA * 0.8;
+    const gw = S.SC * 44, gh = S.SC * 40 * S.SY;
+    ctx.drawImage(glowSprite, VW / 2 - gw / 2, heartCy - gh / 2 + 0, gw, gh);
+    ctx.globalAlpha = 1; ctx.globalCompositeOperation = "source-over";
+  }
+
+  drawLabel(t, smooth(t / 2) * (1 - smooth((t - 12.5) / 1.5)));
+
+  // ---- scene 1: the word heart
+  if (out < 1) {
+    ctx.save();
+    ctx.translate(VW / 2, VH / 2);
+    const sc = (1 + 0.03 * hb) * (1 - 0.18 * out);
+    ctx.scale(sc, sc);
+    ctx.translate(0, S.CY);
+    ctx.globalAlpha = 1 - out;
+    ctx.textAlign = "center"; ctx.textBaseline = "middle";
+
+    const done = t > T_BUILD_END;
+    if (done && out === 0 && now >= S.nextShimmer) {
+      S.shimmer = { p: S.items[Math.floor(S.rnd() * S.items.length)], until: now + 260 };
+      S.nextShimmer = now + 140;
+    }
+    for (const p of S.items) {
+      if (t < p.t0) continue;
+      const u = clamp((t - p.t0) / ANIM);
+      const e = 1 - (1 - u) ** 3, c = p.color;
+      const x = u >= 1 ? p.x : p.x + p.dx * (1 - e);
+      const y = -p.y - (u >= 1 ? 0 : (1 - e) * S.LIFT);
+
+      ctx.font = p.font;
+      ctx.fillStyle = hx(mix(BGC, dim(c, 0.30), e));
+      ctx.fillText(p.text, x + 2 * S.k, y + 3 * S.k);
+      ctx.font = p.big;
+      ctx.fillStyle = hx(mix(BGC, dim(c, 0.20), e * e));
+      ctx.fillText(p.text, x, y);
+      ctx.font = p.font;
+      let col;
+      if (u >= 1) col = (S.shimmer && S.shimmer.p === p && now < S.shimmer.until) ? mix(c, FLASH, 0.6) : mix(c, FLASH, 0.12 * hb);
+      else col = mix(mix(BGC, c, e ** 1.5), FLASH, 0.75 * Math.sin(Math.PI * clamp((u - 0.55) / 0.45)));
+      ctx.fillStyle = hx(col);
+      ctx.fillText(p.text, x, y);
+    }
+    ctx.restore();
+  }
+
+  // ---- scene 2: Sorry Jaan
+  if (t > T_FINAL) drawFinal(t, dt);
+  ctx.globalAlpha = 1;
+}
+
+function frame(now) { draw(now); requestAnimationFrame(frame); }
+
+function restart() { S = build(); hint.classList.remove("show"); }
+
+let rt;
+addEventListener("resize", () => { clearTimeout(rt); rt = setTimeout(resize, 150); });
+addEventListener("orientationchange", () => { clearTimeout(rt); rt = setTimeout(resize, 300); });
+canvas.addEventListener("pointerdown", () => { if ((performance.now() - S.start) / 1000 > T_TEXT + 3) restart(); });
+addEventListener("keydown", e => { if (e.key === "r" || e.key === " ") restart(); });
+
+makeSprites();
+resize();
+try { document.fonts && document.fonts.load(`64px "Great Vibes"`); document.fonts.load(`500 14px "Cormorant Garamond"`); } catch (e) {}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
